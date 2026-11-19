@@ -1,0 +1,206 @@
+# ESPHome: Medisana BS444 body composition scale -> Home Assistant
+# Board: ESP32-C3 Super Mini (any ESP32 with BLE works, adjust `esp32:` below)
+#
+# See README.md for setup instructions.
+
+substitutions:
+  name: medisana-bs444
+  friendly_name: Bathroom scale
+  scale_mac: "AA:BB:CC:DD:EE:FF"   # MAC address of your scale (see README)
+  person: "1"                       # user slot (1-8) on the scale to publish
+  bs444_time: "true"                # true for BS444/BS410/BS430 (time since 2010), false for BS440
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO   # set to DEBUG to see the raw BLE packets
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome   # secured with the API encryption key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dB   # common fix for the weak antenna of the ESP32-C3 Super Mini
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# Timestamp of the last published measurement, so stored history is not re-sent
+globals:
+  - id: last_ts_weight
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_ts_body
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+
+ble_client:
+  - mac_address: ${scale_mac}
+    id: scale
+    on_connect:
+      then:
+        - logger.log: "Scale connected"
+        - delay: 2s   # wait until all three indications are registered
+        # Command 0x02 + current time (little endian) -> scale sends its stored measurements
+        - ble_client.ble_write:
+            id: scale
+            service_uuid: "000078b2-0000-1000-8000-00805f9b34fb"
+            characteristic_uuid: "00008a81-0000-1000-8000-00805f9b34fb"
+            value: !lambda |-
+              uint32_t t = id(ha_time).now().timestamp;
+              if (${bs444_time}) t -= 1262304000UL;
+              return std::vector<uint8_t>{0x02,
+                (uint8_t)(t & 0xFF), (uint8_t)((t >> 8) & 0xFF),
+                (uint8_t)((t >> 16) & 0xFF), (uint8_t)((t >> 24) & 0xFF)};
+    on_disconnect:
+      then:
+        - logger.log: "Scale disconnected"
+
+sensor:
+  # ---------- Raw BLE characteristics (internal) ----------
+  # Order matters: body (8A22), weight (8A21), person (8A82), then the command.
+
+  # Body composition (0x8A22)
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: scale
+    id: raw_body
+    internal: true
+    service_uuid: "000078b2-0000-1000-8000-00805f9b34fb"
+    characteristic_uuid: "00008a22-0000-1000-8000-00805f9b34fb"
+    notify: true
+    update_interval: never
+    lambda: |-
+      ESP_LOGD("bs444", "RAW 8A22: %s", format_hex_pretty(x).c_str());
+      if (x.size() < 16 || x[0] != 0x6F) return NAN;
+      uint32_t ts = x[1] | (x[2] << 8) | (x[3] << 16) | ((uint32_t) x[4] << 24);
+      uint8_t p = x[5];
+      auto u16 = [&](int i) -> uint16_t { return x[i] | (x[i + 1] << 8); };
+      if (p != ${person} || ts <= id(last_ts_body)) return NAN;
+      if (u16(6) == 0) {  // measurement without analysis (e.g. wearing socks)
+        ESP_LOGI("bs444", "No body analysis in this measurement, skipped");
+        return NAN;
+      }
+      id(last_ts_body) = ts;
+      ESP_LOGI("bs444", "New body analysis for person %u", p);
+      id(kcal).publish_state(u16(6));
+      id(fat).publish_state((u16(8) & 0x0FFF) / 10.0f);
+      id(water).publish_state((u16(10) & 0x0FFF) / 10.0f);
+      id(muscle).publish_state((u16(12) & 0x0FFF) / 10.0f);
+      id(bone).publish_state((u16(14) & 0x0FFF) / 10.0f);
+      return NAN;
+
+  # Weight (0x8A21)
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: scale
+    id: raw_weight
+    internal: true
+    service_uuid: "000078b2-0000-1000-8000-00805f9b34fb"
+    characteristic_uuid: "00008a21-0000-1000-8000-00805f9b34fb"
+    notify: true
+    update_interval: never
+    lambda: |-
+      ESP_LOGD("bs444", "RAW 8A21: %s", format_hex_pretty(x).c_str());
+      if (x.size() < 14 || x[0] != 0x1D) return NAN;
+      uint16_t raw = x[1] | (x[2] << 8);
+      uint32_t ts = x[5] | (x[6] << 8) | (x[7] << 16) | ((uint32_t) x[8] << 24);
+      uint8_t p = x[13];
+      if (p != ${person} || ts <= id(last_ts_weight)) return NAN;
+      id(last_ts_weight) = ts;
+      ESP_LOGI("bs444", "New weight for person %u: %.2f kg", p, raw / 100.0f);
+      id(weight).publish_state(raw / 100.0f);
+      return NAN;
+
+  # Person profile (0x8A82) - must be subscribed, otherwise the scale sends nothing
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: scale
+    id: raw_person
+    internal: true
+    service_uuid: "000078b2-0000-1000-8000-00805f9b34fb"
+    characteristic_uuid: "00008a82-0000-1000-8000-00805f9b34fb"
+    notify: true
+    update_interval: never
+    lambda: |-
+      ESP_LOGD("bs444", "RAW 8A82: %s", format_hex_pretty(x).c_str());
+      return NAN;
+
+  # ---------- Sensors for Home Assistant ----------
+  - platform: template
+    id: weight
+    name: "Weight"
+    force_update: true   # new measurement in HA even when the value is unchanged
+    unit_of_measurement: kg
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: fat
+    name: "Body fat"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: water
+    name: "Body water"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: muscle
+    name: "Muscle mass"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: bone
+    name: "Bone mass"
+    unit_of_measurement: kg
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: kcal
+    name: "Calories (BMR)"
+    unit_of_measurement: kcal
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 120s
+
+button:
+  - platform: restart
+    name: "Restart"
