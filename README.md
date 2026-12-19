@@ -75,6 +75,79 @@ On the very first connection the scale sends all stored measurements, so you wil
 
 Measurements without body analysis (for example with socks on) only update the weight.
 
+## Dashboard card with trend arrows
+
+![Medisana scale card](card/preview.png)
+
+This repository also has a Lovelace card that shows your weight, a weight trend line, fat, water, muscle, bone, BMI and calories, with an arrow per value that compares it with your **previous measurement**:
+
+- green arrow: changed in the good direction (less fat, more water or muscle, lower BMI)
+- red arrow: changed in the wrong direction
+- grey arrow: unchanged (bone mass is always shown neutral)
+
+The time of the last measurement is shown in the top right corner.
+
+### 1. Trend sensors (Home Assistant package)
+
+Home Assistant does not remember the previous value of a sensor, so the changes are calculated by [`homeassistant/medisana_bs444_trend.yaml`](homeassistant/medisana_bs444_trend.yaml). It adds:
+
+| Entity | Meaning |
+|---|---|
+| `sensor.weegschaal_gewicht_verschil` | Weight change vs previous measurement (kg) |
+| `sensor.weegschaal_vet_verschil` | Body fat change (%) |
+| `sensor.weegschaal_water_verschil` | Body water change (%) |
+| `sensor.weegschaal_spier_verschil` | Muscle mass change (%) |
+| `sensor.weegschaal_bot_verschil` | Bone mass change (kg) |
+| `sensor.weegschaal_bmi` | BMI |
+| `sensor.weegschaal_bmi_verschil` | BMI change |
+| `sensor.weegschaal_laatste_meting` | Time of the last measurement |
+| `input_number.weegschaal_lengte` | Your height in cm (for the BMI) |
+
+Each change sensor also has the attributes `laatste` (this measurement) and `vorige` (the previous one).
+
+1. Enable packages in `configuration.yaml` if you haven't yet:
+   ```yaml
+   homeassistant:
+     packages: !include_dir_named packages
+   ```
+2. Copy `medisana_bs444_trend.yaml` to your `packages` folder.
+3. In that file, replace `sensor.bathroom_scale_weight` (in the trigger **and** under `variables:`) and the other `sensor.bathroom_scale_*` entity IDs with your own. You find them on the ESPHome device page in Home Assistant.
+4. Restart Home Assistant and set your height in `input_number.weegschaal_lengte`.
+5. Weigh yourself twice. The first measurement only stores the values; from the second one on you get changes.
+
+How it works: the weight sensor has `force_update`, so every weighing triggers an update, even if your weight is exactly the same. One minute later (when the body analysis has arrived too) every value the scale reported in this measurement is compared with the stored value from the previous measurement. A measurement without body analysis (e.g. with socks on) only updates the weight and BMI; the other arrows keep their previous change. When the ESP32 reconnects and re-sends the last weight, this is ignored. Requires Home Assistant 2024.10 or newer.
+
+### 2. The card
+
+1. Copy [`card/medisana-scale-card.js`](card/medisana-scale-card.js) to `/config/www/medisana-scale-card.js`.
+2. Add it as a resource: **Settings → Dashboards → ⋮ → Resources → Add resource**, URL `/local/medisana-scale-card.js`, type *JavaScript module*.
+3. Refresh your browser and add the card (search for *Medisana Scale Card*), or use YAML:
+
+```yaml
+type: custom:medisana-scale-card
+name: Freek
+weight: sensor.bathroom_scale_weight
+fat: sensor.bathroom_scale_body_fat
+water: sensor.bathroom_scale_body_water
+muscle: sensor.bathroom_scale_muscle_mass
+bone: sensor.bathroom_scale_bone_mass
+kcal: sensor.bathroom_scale_calories_bmr
+```
+
+The change sensors, BMI and last-measurement sensor default to the entity IDs from the package above. Other options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `name` | weight sensor name | Name in the header |
+| `subtitle` | `Medisana BS 444` | Text under the name |
+| `weight_goal` | `lose` | `lose`, `gain` or `keep`: which direction of weight change is green |
+| `history_days` | `30` | Days shown in the weight trend line |
+| `show_graph` | `true` | Show the weight trend line |
+| `language` | `nl` | `nl` or `en` |
+| `weight_change`, `fat_change`, `water_change`, `muscle_change`, `bone_change`, `bmi`, `bmi_change`, `last_measurement` | package entities | Override if you renamed them |
+
+Tap a value to open its history.
+
 ## Troubleshooting
 
 | Symptom | Fix |

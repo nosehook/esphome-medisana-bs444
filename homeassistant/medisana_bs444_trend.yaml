@@ -1,0 +1,166 @@
+# Medisana BS444 - trend sensors for Home Assistant
+#
+# Adds, for every measurement:
+#   - the change versus the previous measurement for weight, fat, water, muscle, bone and BMI
+#   - BMI (from the weight and your height)
+#   - the time of the last measurement
+#
+# Put this file in your packages folder (see README). Then:
+#   1. Replace sensor.bathroom_scale_weight in the trigger below with your own weight sensor.
+#   2. Replace the entity IDs under `variables:` with your own sensors.
+#   3. Restart Home Assistant and set your height in input_number.weegschaal_lengte.
+#
+# How it works: the weight sensor has force_update, so it fires on every weighing.
+# One minute later (so the body analysis has arrived too) every value that the scale
+# reported in this measurement is compared with the value stored from the previous one.
+# A value that was not reported (e.g. no body analysis because you wore socks) keeps
+# its previous change. Values are kept across restarts.
+
+input_number:
+  weegschaal_lengte:
+    name: Weegschaal lengte
+    min: 100
+    max: 230
+    step: 1
+    unit_of_measurement: cm
+    mode: box
+    icon: mdi:human-male-height
+
+template:
+  - triggers:
+      - trigger: state
+        entity_id: sensor.bathroom_scale_weight   # <-- your weight sensor
+        for: "00:01:00"
+    variables:
+      weight_entity: sensor.bathroom_scale_weight  # <-- your sensors
+      fat_entity: sensor.bathroom_scale_body_fat
+      water_entity: sensor.bathroom_scale_body_water
+      muscle_entity: sensor.bathroom_scale_muscle_mass
+      bone_entity: sensor.bathroom_scale_bone_mass
+      height_entity: input_number.weegschaal_lengte
+      # values reported up to 3 minutes before the weight belong to this measurement
+      cutoff: "{{ as_timestamp(trigger.to_state.last_updated) - 180 }}"
+      weight: "{{ trigger.to_state.state | float(0) }}"
+      height_m: "{{ states(height_entity) | float(0) / 100 }}"
+    conditions:
+      - condition: template
+        # skip unknown values, and the last weight being re-sent after the ESP32 reconnects
+        value_template: >-
+          {{ is_number(trigger.to_state.state)
+             and not (trigger.from_state is not none
+                      and trigger.from_state.state in ['unavailable', 'unknown']
+                      and state_attr('sensor.weegschaal_gewicht_verschil', 'laatste') | float(-1)
+                          == trigger.to_state.state | float) }}
+    sensor:
+      - name: Weegschaal laatste meting
+        unique_id: weegschaal_laatste_meting
+        device_class: timestamp
+        icon: mdi:clock-check-outline
+        state: "{{ trigger.to_state.last_updated.isoformat() }}"
+
+      - name: Weegschaal gewicht verschil
+        unique_id: weegschaal_gewicht_verschil
+        unit_of_measurement: kg
+        icon: mdi:scale-bathroom
+        state: >-
+          {% set prev = this.attributes.laatste | default(none) %}
+          {{ (weight - prev | float) | round(2) if is_number(prev) else none }}
+        attributes:
+          laatste: "{{ weight }}"
+          vorige: "{{ this.attributes.laatste | default(none) }}"
+
+      - name: Weegschaal BMI
+        unique_id: weegschaal_bmi
+        icon: mdi:human
+        state_class: measurement
+        state: >-
+          {{ (weight / height_m ** 2) | round(1) if height_m > 1 else none }}
+
+      - name: Weegschaal BMI verschil
+        unique_id: weegschaal_bmi_verschil
+        icon: mdi:human
+        state: >-
+          {% set bmi = (weight / height_m ** 2) | round(1) if height_m > 1 else none %}
+          {% set prev = this.attributes.laatste | default(none) %}
+          {{ (bmi - prev | float) | round(1) if bmi is not none and is_number(prev) else none }}
+        attributes:
+          laatste: >-
+            {{ (weight / height_m ** 2) | round(1) if height_m > 1 else this.attributes.laatste | default(none) }}
+          vorige: "{{ this.attributes.laatste | default(none) }}"
+
+      - name: Weegschaal vet verschil
+        unique_id: weegschaal_vet_verschil
+        unit_of_measurement: "%"
+        icon: mdi:water-percent
+        state: >-
+          {% set s = states[fat_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+          {% set prev = this.attributes.laatste | default(none) %}
+          {% if fresh %}
+            {{ (s.state | float - prev | float) | round(1) if is_number(prev) else none }}
+          {% else %}
+            {{ this.state if is_number(this.state) else none }}
+          {% endif %}
+        attributes:
+          laatste: >-
+            {% set s = states[fat_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ s.state | float if fresh else this.attributes.laatste | default(none) }}
+          vorige: >-
+            {% set s = states[fat_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ this.attributes.laatste | default(none) if fresh else this.attributes.vorige | default(none) }}
+      - name: Weegschaal water verschil
+        unique_id: weegschaal_water_verschil
+        unit_of_measurement: "%"
+        icon: mdi:water
+        state: >-
+          {% set s = states[water_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+          {% set prev = this.attributes.laatste | default(none) %}
+          {% if fresh %}
+            {{ (s.state | float - prev | float) | round(1) if is_number(prev) else none }}
+          {% else %}
+            {{ this.state if is_number(this.state) else none }}
+          {% endif %}
+        attributes:
+          laatste: >-
+            {% set s = states[water_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ s.state | float if fresh else this.attributes.laatste | default(none) }}
+          vorige: >-
+            {% set s = states[water_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ this.attributes.laatste | default(none) if fresh else this.attributes.vorige | default(none) }}
+      - name: Weegschaal spier verschil
+        unique_id: weegschaal_spier_verschil
+        unit_of_measurement: "%"
+        icon: mdi:arm-flex
+        state: >-
+          {% set s = states[muscle_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+          {% set prev = this.attributes.laatste | default(none) %}
+          {% if fresh %}
+            {{ (s.state | float - prev | float) | round(1) if is_number(prev) else none }}
+          {% else %}
+            {{ this.state if is_number(this.state) else none }}
+          {% endif %}
+        attributes:
+          laatste: >-
+            {% set s = states[muscle_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ s.state | float if fresh else this.attributes.laatste | default(none) }}
+          vorige: >-
+            {% set s = states[muscle_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ this.attributes.laatste | default(none) if fresh else this.attributes.vorige | default(none) }}
+      - name: Weegschaal bot verschil
+        unique_id: weegschaal_bot_verschil
+        unit_of_measurement: "kg"
+        icon: mdi:bone
+        state: >-
+          {% set s = states[bone_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+          {% set prev = this.attributes.laatste | default(none) %}
+          {% if fresh %}
+            {{ (s.state | float - prev | float) | round(1) if is_number(prev) else none }}
+          {% else %}
+            {{ this.state if is_number(this.state) else none }}
+          {% endif %}
+        attributes:
+          laatste: >-
+            {% set s = states[bone_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ s.state | float if fresh else this.attributes.laatste | default(none) }}
+          vorige: >-
+            {% set s = states[bone_entity] %}{% set fresh = s is not none and is_number(s.state) and as_timestamp(s.last_reported, 0) >= cutoff %}
+            {{ this.attributes.laatste | default(none) if fresh else this.attributes.vorige | default(none) }}
