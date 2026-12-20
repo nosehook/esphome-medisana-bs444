@@ -44,11 +44,11 @@ template:
       height_m: "{{ states(height_entity) | float(0) / 100 }}"
     conditions:
       - condition: template
-        # skip unknown values, and the last weight being re-sent after the ESP32 reconnects
+        # skip unknown values, and the last weight being re-sent after the ESP32 reconnects or HA restarts
         value_template: >-
           {{ is_number(trigger.to_state.state)
-             and not (trigger.from_state is not none
-                      and trigger.from_state.state in ['unavailable', 'unknown']
+             and not ((trigger.from_state is none
+                       or trigger.from_state.state in ['unavailable', 'unknown'])
                       and state_attr('sensor.weegschaal_gewicht_verschil', 'laatste') | float(-1)
                           == trigger.to_state.state | float) }}
     sensor:
