@@ -1,5 +1,5 @@
 /*
- * medisana-scale-card  v1.0.0
+ * medisana-scale-card  v1.0.1
  * Lovelace card for a Medisana BS444 body composition scale read by ESPHome.
  *
  *   type: custom:medisana-scale-card
@@ -18,7 +18,7 @@
  * - The change sensors come from homeassistant/medisana_bs444_trend.yaml in this repository.
  */
 (() => {
-  const VERSION = "1.0.0";
+  const VERSION = "1.0.1";
   const TAG = "medisana-scale-card";
 
   const T = {
@@ -187,7 +187,11 @@
       const c = this._config;
       const s = this._hass.states[c.last_measurement];
       let d = s && !BAD.has(s.state) ? new Date(s.state) : null;
-      if (!d || isNaN(d)) { const w = this._hass.states[c.weight]; d = w ? new Date(w.last_updated) : null; }
+      if (!d || isNaN(d)) {
+        const w = this._hass.states[c.weight];
+        const a = w?.attributes.laatste_meting || w?.attributes.last_measurement;
+        d = w ? new Date(a || w.last_updated) : null;
+      }
       if (!d || isNaN(d)) return "–";
       const lang = this._hass?.locale?.language || c.language;
       const time = d.toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
